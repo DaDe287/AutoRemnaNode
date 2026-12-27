@@ -249,3 +249,25 @@ echo '0 3 1 * * bash /root/scripts/renew-self-steal-serv.sh' >> /var/spool/cron/
 
 echo "Готово: https://$domain:8443"
 echo "Лендинг: $landing"
+
+(
+  set -e
+  umask 077
+
+  mkdir -p "$HOME/warp-wireguard"
+  cd "$HOME/warp-wireguard"
+
+  version=2.3.1
+  binary="wgcf_${version}_linux_$(dpkg --print-architecture)"
+  release="https://github.com/ViRb3/wgcf/releases/download/v${version}"
+
+  curl -fLO "$release/$binary"
+  curl -fLO "$release/checksums.txt"
+  sha256sum --check --ignore-missing checksums.txt
+  sudo install -m 0755 "$binary" /usr/local/bin/wgcf
+
+  [ -s wgcf-account.toml ] || wgcf register
+  wgcf generate
+)
+
+cat /root/warp-wireguard/wgcf-profile.conf

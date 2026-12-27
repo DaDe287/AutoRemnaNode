@@ -30,7 +30,7 @@ ufw --force enable
 
 curl -fsSL https://raw.githubusercontent.com/DaDe287/Traffic-Guard/refs/heads/main/install.sh | sudo bash
 
-read -r -p 'Введите IP или домен: ' ip
+read -r -p 'Введите IP или домен админ панели: ' ip
 
 while :; do
     port=$RANDOM

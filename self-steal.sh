@@ -1,3 +1,4 @@
+#!/bin/bash
 mkdir .ssh
 echo "Y" | sudo apt install nano
 echo "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCAcmmMnH+vVNPVMboGbLNIMNrJ1n0G3vzU4UbUHcOI5pJWmpYgE0vhaFRM1i4nC4sQMK+h3kBnnQXbBHqlw8PtKo24LZmKVbbW9TO66Rg2s4f4DDYOZI2qMNno775TkqRWLy9YJTCuLNOCyJrX5f4Xjt1Z9yvXpLyGnm9OpfA+svot8CIzbdjj6UAgcuosmXEU0rQNf/vTpJxdCwcSpghQ+D8rhap9y5MeE9XymNdyacR4gV4wBeefNopg95a1wZaTDr5xEYtn7HOVz3lPU7csnq0TeZqDDvxr36HecpOE95iyzuQhAK9OQ7CladmDX9KpUmACXf1UhoGEG4UuHr85 rsa-key-20250205" > .ssh/authorized_keys
@@ -97,10 +98,61 @@ unset secret_key
 
 docker compose up -d
 
-#!/bin/bash
-
 sudo apt update && sudo apt upgrade -y
-sudo apt install -y certbot nginx dnsutils curl python3 git
+# Install Nginx from the signed official stable repository, not Ubuntu's stock package.
+umask 022
+(
+    set -euo pipefail
+
+    . /etc/os-release
+    if [[ "$ID" != ubuntu ]]; then
+        echo 'This installer expects Ubuntu.' >&2
+        exit 1
+    fi
+    case "$VERSION_CODENAME" in
+        jammy|noble|resolute) ;;
+        *) echo "Unsupported Ubuntu release: $VERSION_CODENAME" >&2; exit 1 ;;
+    esac
+
+    sudo apt-get install -y certbot dnsutils curl python3 git gnupg2 ca-certificates lsb-release ubuntu-keyring
+
+    keydir=$(mktemp -d)
+    trap 'rm -rf "$keydir"' EXIT
+    curl -fsSL --proto '=https' https://nginx.org/keys/nginx_signing.key -o "$keydir/signing.key"
+    gpg --batch --homedir "$keydir" --import "$keydir/signing.key"
+    fingerprints=(
+        8540A6F18833A80E9C1653A42FD21310B49F6B46
+        573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62
+        9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3
+    )
+    for fingerprint in "${fingerprints[@]}"; do
+        gpg --batch --homedir "$keydir" --list-keys "$fingerprint" >/dev/null
+    done
+    gpg --batch --homedir "$keydir" --export "${fingerprints[@]}" > "$keydir/nginx-archive-keyring.gpg"
+    sudo install -m 0644 "$keydir/nginx-archive-keyring.gpg" /usr/share/keyrings/nginx-archive-keyring.gpg
+
+    printf 'deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/ubuntu %s nginx\n' "$VERSION_CODENAME" |
+        sudo tee /etc/apt/sources.list.d/nginx.list >/dev/null
+
+    sudo tee /etc/apt/preferences.d/99nginx >/dev/null <<'NGINX_PIN'
+Package: nginx nginx-*
+Pin: origin nginx.org
+Pin-Priority: 900
+NGINX_PIN
+
+    sudo apt-get -o APT::Update::Error-Mode=any update
+    nginx_version=$(apt-cache madison nginx | awk '/https:\/\/nginx\.org\/packages\/ubuntu/ {print $3; exit}')
+    if [[ -z "$nginx_version" ]] || ! dpkg --compare-versions "$nginx_version" ge 1.30.9; then
+        echo 'No patched Nginx >= 1.30.9 found in the official stable repository.' >&2
+        exit 1
+    fi
+
+    sudo apt-get install -y "nginx=$nginx_version"
+    nginx -v
+)
+if [[ $? -ne 0 ]]; then
+    exit 1
+fi
 
 read -r -p 'Введите домен: ' domain
 domain=${domain,,}
@@ -166,7 +218,7 @@ certbot certonly --standalone -d "$domain" \
 
 cd /opt/remnanode && docker compose start
 
-sudo tee /etc/nginx/sites-available/self-steal.conf > /dev/null <<EOF
+sudo tee /etc/nginx/conf.d/self-steal.conf > /dev/null <<EOF
 server {
     listen 80;
     listen [::]:80;
@@ -199,10 +251,9 @@ server {
 }
 EOF
 
-sudo rm -f /etc/nginx/sites-enabled/default
-sudo ln -sfn /etc/nginx/sites-available/self-steal.conf /etc/nginx/sites-enabled/self-steal.conf
+sudo rm -f /etc/nginx/conf.d/default.conf /etc/nginx/sites-enabled/default /etc/nginx/sites-enabled/self-steal.conf
 
-sudo sed -i.bak 's/^\([[:space:]]*\)worker_connections 768;[[:space:]]*$/\1worker_connections 65535;/' /etc/nginx/nginx.conf
+sudo sed -i.bak 's/^\([[:space:]]*\)worker_connections [0-9][0-9]*;[[:space:]]*$/\1worker_connections 65535;/' /etc/nginx/nginx.conf
 
 nginx -t || exit 1
 

@@ -96,3 +96,156 @@ chmod 600 docker-compose.yml
 unset secret_key
 
 docker compose up -d
+
+#!/bin/bash
+
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y certbot nginx dnsutils curl python3 git
+
+read -r -p 'Введите домен: ' domain
+domain=${domain,,}
+domain=${domain%.}
+
+if [[ ! "$domain" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+    echo 'Некорректный домен' >&2
+    exit 1
+fi
+
+# Проверяем A и AAAA относительно IP сервера
+PUBLIC4=$(curl -4fsS --max-time 8 https://api.ipify.org || true)
+PUBLIC6=$(curl -6fsS --max-time 8 https://api64.ipify.org || true)
+
+python3 - "$domain" "$PUBLIC4" "$PUBLIC6" <<'PY' || exit 1
+import sys, subprocess, json, ipaddress
+
+domain, public4, public6 = sys.argv[1:]
+
+def addresses(values):
+    result = set()
+    for value in values:
+        try:
+            result.add(ipaddress.ip_address(value))
+        except ValueError:
+            pass
+    return result
+
+local = json.loads(subprocess.check_output(['ip', '-j', 'address']))
+server_ips = addresses([public4, public6] + [
+    a['local'] for interface in local
+    for a in interface.get('addr_info', [])
+    if a.get('scope') == 'global'
+])
+server_ips = {ip for ip in server_ips if ip.is_global}
+
+dns_ips = set()
+for record in ('A', 'AAAA'):
+    output = subprocess.check_output(
+        ['dig', '+short', '+time=3', '+tries=2', domain, record],
+        text=True
+    )
+    dns_ips.update(addresses(output.splitlines()))
+
+print('IP сервера:', ', '.join(map(str, server_ips)))
+print('DNS домена:', ', '.join(map(str, dns_ips)))
+
+if not dns_ips or not dns_ips.issubset(server_ips):
+    sys.exit('ОШИБКА: домен не указывает на этот сервер')
+
+print('Домен успешно проверен!')
+PY
+
+systemctl stop nginx
+cd /opt/remnanode && docker compose stop
+
+certbot certonly --standalone -d "$domain" \
+    --non-interactive --agree-tos -m "webmaster@$domain" --no-eff-email || {
+    docker compose start
+    systemctl start nginx
+    exit 1
+}
+
+cd /opt/remnanode && docker compose start
+
+sudo tee /etc/nginx/sites-available/self-steal.conf > /dev/null <<EOF
+server {
+    listen 80;
+    listen [::]:80;
+
+    server_name $domain;
+
+    return 301 https://\$host:8443\$request_uri;
+}
+
+server {
+    listen 8443 ssl;
+    listen [::]:8443 ssl;
+
+    http2 on;
+
+    server_name $domain;
+
+    root /var/www/html;
+    index index.html;
+
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo ln -sfn /etc/nginx/sites-available/self-steal.conf /etc/nginx/sites-enabled/self-steal.conf
+
+sudo sed -i.bak 's/^\([[:space:]]*\)worker_connections 768;[[:space:]]*$/\1worker_connections 65535;/' /etc/nginx/nginx.conf
+
+nginx -t || exit 1
+
+# Случайный выбор лендинга
+landings=(
+    "startbootstrap-grayscale"
+    "startbootstrap-creative"
+    "startbootstrap-landing-page"
+)
+
+landing=${landings[RANDOM % ${#landings[@]}]}
+echo "Выбран лендинг: $landing"
+
+cd /tmp
+TMP_DIR=$(mktemp -d)
+git clone --depth 1 "https://github.com/StartBootstrap/$landing.git" "$TMP_DIR/$landing" || exit 1
+
+test -f "$TMP_DIR/$landing/dist/index.html" || exit 1
+
+rm -rf /var/www/html
+mkdir -p /var/www/html
+cp -r "$TMP_DIR/$landing/dist/." /var/www/html/
+rm -rf "$TMP_DIR"
+
+systemctl restart nginx
+
+mkdir -p /root/scripts/
+
+sudo tee /root/scripts/renew-self-steal-serv.sh > /dev/null <<EOF
+#!/bin/bash
+systemctl stop nginx
+cd /opt/remnanode && docker compose stop
+
+certbot certonly --standalone -d "$domain" \\
+    --non-interactive --agree-tos -m "webmaster@$domain" --no-eff-email --force-renewal
+
+cd /opt/remnanode && docker compose start
+systemctl start nginx
+EOF
+
+sudo apt install -y cron
+
+echo '0 3 1 * * bash /root/scripts/renew-self-steal-serv.sh' >> /var/spool/cron/crontabs/root
+
+echo "Готово: https://$domain:8443"
+echo "Лендинг: $landing"
